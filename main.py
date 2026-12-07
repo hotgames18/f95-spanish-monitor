@@ -11,7 +11,7 @@ from bs4 import BeautifulSoup
 TOKEN = os.getenv("TELEGRAM_TOKEN")
 CHAT_ID = os.getenv("CHAT_ID")
 MEMORY_FILE = "memoria.json"
-MAX_MEMORY = 1200
+MAX_MEMORY = 2000
 MAX_FETCH_PER_RUN = 30
 MIN_DELAY = 1.2
 
@@ -63,6 +63,10 @@ def save_mem(mem):
 
 
 memory = load_mem()
+
+
+def norm_ver(s):
+    return re.sub(r'[^a-z0-9]+', '', (s or '').lower())
 
 
 def send_message(text):
@@ -177,7 +181,6 @@ def field_block(text, name):
 
 
 def mirror_language_html(html):
-    """Idiomas desde el contenedor HTML (incluye chips ocultos si están en el DOM)."""
     soup = BeautifulSoup(html, 'html.parser')
     lab = None
     for s in soup.find_all(string=re.compile(r'^\s*Language\s*:', re.I)):
@@ -195,6 +198,12 @@ def mirror_language_html(html):
             return re.sub(r'\s+', ' ', m.group(1)).strip()
         node = node.parent
     return ""
+
+
+def hidden_spanish(html):
+    vals = re.findall(r'(?:title|aria-label|data-[a-z-]+)\s*=\s*"([^"]+)"', html, re.I)
+    joined = ' '.join(vals).lower()
+    return any(k in joined for k in SPANISH_KW)
 
 
 def title_version(title):
@@ -260,6 +269,10 @@ def evaluate(text, title, allow_extras=False, lang_override=""):
     return (has_spanish, has_android, ver, os_line, lang_line), ""
 
 
+def remember(key, tver, ver):
+    memory[key] = norm_ver(tver or ver)
+
+
 def try_f95(session):
     latest, games, home_threads = discover_forums(session)
     listing = {}
@@ -279,30 +292,39 @@ def try_f95(session):
     if not listing:
         return [], 0
 
-    candidates, analyzed, fetched, seen_pid = [], 0, 0, set()
+    candidates, analyzed, fetched, skipped = [], 0, 0, 0
     for pid, (title, link) in listing.items():
         if fetched >= MAX_FETCH_PER_RUN:
+            print(f"⏸️ Límite de {MAX_FETCH_PER_RUN} páginas por run; el resto entra en el siguiente (lo analizado ya se recuerda).")
             break
+        if NON_GAME_TITLE.search(title):
+            continue
         tver = title_version(title)
-        if tver and memory.get(pid) == tver:
+        if tver and memory.get(pid) == norm_ver(tver):
+            skipped += 1
             continue
         node = get_first_post(session, link)
         if node is None:
             continue
         fetched += 1
         analyzed += 1
-        res, reason = evaluate(node.get_text("\n", strip=True), title, allow_extras=True)
+        text = node.get_text("\n", strip=True)
+        res, reason = evaluate(text, title, allow_extras=True)
         if res is None:
             print(f"⏭️ Omitido ({reason}): {title[:60]}")
+            remember(pid, tver, title_version(title))
             continue
         es, android, ver, os_line, lang_line = res
+        is_new = memory.get(pid) != norm_ver(ver)
+        remember(pid, tver, ver)
         print(f"🔍 {title[:60]} | OS: {os_line or '—'} | Lang: {lang_line or '—'} | ES={es} AND={android}")
-        if es and android and pid not in seen_pid:
-            if memory.get(pid) == ver:
-                print(f"🔁 Ya avisado en versión {ver}: {title[:60]}")
+        if es and android:
+            if not is_new:
+                print(f"🔁 Ya analizado en versión {ver}: {title[:60]}")
             else:
-                seen_pid.add(pid)
                 candidates.append((pid, title, ver, os_line, lang_line, link, "F95 público"))
+    if skipped:
+        print(f"🔁 {skipped} hilos sin cambios de versión (no se re-descargan).")
     return candidates, analyzed
 
 
@@ -323,17 +345,19 @@ def collect_mirror(session, pages=3):
 
 
 def try_mirror(session):
-    candidates, analyzed, fetched, skipped, seen_pid = [], 0, 0, 0, set()
+    candidates, analyzed, fetched, skipped = [], 0, 0, 0
     items = collect_mirror(session)
     if items:
         print(f"📋 Listado mirror: {len(items)} juegos")
     for url, title in items:
         if fetched >= MAX_FETCH_PER_RUN:
-            print(f"⏸️ Límite de {MAX_FETCH_PER_RUN} páginas nuevas por run; el resto se revisa en el siguiente.")
+            print(f"⏸️ Límite de {MAX_FETCH_PER_RUN} páginas por run; el resto entra en el siguiente (lo analizado ya se recuerda).")
             break
+        if NON_GAME_TITLE.search(title):
+            continue
         slug = "mirror:" + url.rstrip('/').split('/')[-1]
         tver = title_version(title)
-        if tver and memory.get(slug) == tver:
+        if tver and memory.get(slug) == norm_ver(tver):
             skipped += 1
             continue
         r = fetch(session, url)
@@ -346,18 +370,24 @@ def try_mirror(session):
         res, reason = evaluate(text, title, allow_extras=False, lang_override=lang_html)
         if res is None:
             print(f"⏭️ Omitido mirror ({reason}): {title[:60]}")
+            remember(slug, tver, title_version(title))
             continue
         es, android, ver, os_line, lang_line = res
         if re.search(r'\+\s*\d+', lang_line):
-            print(f"⚠️ Idiomas colapsados (+N) en mirror, lista incompleta: {title[:60]}")
+            if android and hidden_spanish(r.text):
+                es = True
+                print(f"🈺 Idiomas ocultos recuperados de atributos HTML: {title[:60]}")
+            else:
+                print(f"⚠️ Idiomas colapsados (+N), lista incompleta: {title[:60]}")
         m = re.search(r'https://f95zone\.to/threads/[^"\s<>]+?\.\d+', r.text)
         link = m.group(0) if m else url
+        is_new = memory.get(slug) != norm_ver(ver)
+        remember(slug, tver, ver)
         print(f"🔍 {title[:60]} | OS: {os_line or '—'} | Lang: {lang_line or '—'} | ES={es} AND={android}")
-        if es and android and slug not in seen_pid:
-            if memory.get(slug) == ver:
-                print(f"🔁 Ya avisado en versión {ver}: {title[:60]}")
+        if es and android:
+            if not is_new:
+                print(f"🔁 Ya analizado en versión {ver}: {title[:60]}")
             else:
-                seen_pid.add(slug)
                 candidates.append((slug, title, ver, os_line, lang_line, link, "mirror"))
     if skipped:
         print(f"🔁 {skipped} juegos sin cambios de versión (no se re-descargan).")
@@ -390,7 +420,6 @@ def check_updates():
                f"🔎 Fuente: {mode}\n\n"
                f"🔗 <a href='{link}'>Ver hilo</a>")
         if send_message(msg):
-            memory[pid] = ver
             count += 1
 
     print(f"✅ Revisión terminada. {analyzed} hilos analizados, {count} avisos enviados.")
@@ -399,7 +428,7 @@ def check_updates():
 
 
 if __name__ == "__main__":
-    print("🚀 Monitor F95 Español + Android - v10 (campos limpios sin sangrado inline)")
+    print("🚀 Monitor F95 Español + Android - v11 (cobertura completa de la cola)")
     if not TOKEN or not CHAT_ID:
         print("❌ Faltan TELEGRAM_TOKEN o CHAT_ID")
         sys.exit(1)
