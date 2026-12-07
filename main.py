@@ -43,12 +43,34 @@ _robots = {}
 _blocked = set()
 
 
+def norm_ver(s):
+    """Normaliza versión extrayendo solo el patrón numérico significativo."""
+    if not s:
+        return ""
+    m = re.search(r'(\d+(?:\.\d+)+)', s)
+    if m:
+        return re.sub(r'\D', '', m.group(1))
+    digits = re.sub(r'\D', '', s)
+    return digits if digits else re.sub(r'[^a-z0-9]', '', s.lower())
+
+
 def load_mem():
+    """Carga memoria y migra valores antiguos al formato actual."""
     try:
         with open(MEMORY_FILE, "r") as f:
             data = json.load(f)
         if isinstance(data, dict):
-            return data
+            mem = {}
+            migrated = 0
+            for k, v in data.items():
+                nv = norm_ver(str(v))
+                if nv:
+                    mem[k] = nv
+                    if nv != str(v):
+                        migrated += 1
+            if migrated:
+                print(f"🔄 Memoria migrada: {migrated} valores re-normalizados")
+            return mem
         if isinstance(data, list):
             return {pid: "" for pid in data}
     except (FileNotFoundError, json.JSONDecodeError):
@@ -63,19 +85,6 @@ def save_mem(mem):
 
 
 memory = load_mem()
-
-
-def norm_ver(s):
-    """Normaliza versión extrayendo solo dígitos y letras significativas."""
-    if not s:
-        return ""
-    # Extraer patrón numérico principal (ej: "0.1.0" → "010", "1.7.7.0" → "1770")
-    m = re.search(r'(\d+(?:\.\d+)+)', s)
-    if m:
-        return re.sub(r'\D', '', m.group(1))
-    # Si no hay patrón numérico, extraer solo dígitos
-    digits = re.sub(r'\D', '', s)
-    return digits if digits else re.sub(r'[^a-z0-9]', '', s.lower())
 
 
 def send_message(text):
@@ -279,7 +288,6 @@ def evaluate(text, title, allow_extras=False, lang_override=""):
 
 
 def remember(key, tver):
-    """Guarda solo la versión del título (consistente)."""
     if tver:
         memory[key] = norm_ver(tver)
 
@@ -306,7 +314,7 @@ def try_f95(session):
     candidates, analyzed, fetched, skipped = [], 0, 0, 0
     for pid, (title, link) in listing.items():
         if fetched >= MAX_FETCH_PER_RUN:
-            print(f"⏸️ Límite de {MAX_FETCH_PER_RUN} páginas por run; el resto entra en el siguiente (lo analizado ya se recuerda).")
+            print(f"⏸️ Límite de {MAX_FETCH_PER_RUN} juegos por run; el resto entra en el siguiente (lo analizado ya se recuerda).")
             break
         if NON_GAME_TITLE.search(title):
             continue
@@ -328,7 +336,7 @@ def try_f95(session):
         es, android, ver, os_line, lang_line = res
         is_new = memory.get(pid) != norm_ver(tver)
         remember(pid, tver)
-        print(f"🔍 {title[:60]} | OS: {os_line or '—'} | Lang: {lang_line or '—'} | ES={es} AND={android} | tver={tver} mem={memory.get(pid)}")
+        print(f"🔍 {title[:60]} | OS: {os_line or '—'} | Lang: {lang_line or '—'} | ES={es} AND={android}")
         if es and android:
             if not is_new:
                 print(f"🔁 Ya analizado en versión {tver}: {title[:60]}")
@@ -362,7 +370,7 @@ def try_mirror(session):
         print(f"📋 Listado mirror: {len(items)} juegos")
     for url, title in items:
         if fetched >= MAX_FETCH_PER_RUN:
-            print(f"⏸️ Límite de {MAX_FETCH_PER_RUN} páginas por run; el resto entra en el siguiente (lo analizado ya se recuerda).")
+            print(f"⏸️ Límite de {MAX_FETCH_PER_RUN} juegos por run; el resto entra en el siguiente (lo analizado ya se recuerda).")
             break
         if NON_GAME_TITLE.search(title):
             continue
@@ -394,7 +402,7 @@ def try_mirror(session):
         link = m.group(0) if m else url
         is_new = memory.get(slug) != norm_ver(tver)
         remember(slug, tver)
-        print(f"🔍 {title[:60]} | OS: {os_line or '—'} | Lang: {lang_line or '—'} | ES={es} AND={android} | tver={tver} mem={memory.get(slug)}")
+        print(f"🔍 {title[:60]} | OS: {os_line or '—'} | Lang: {lang_line or '—'} | ES={es} AND={android}")
         if es and android:
             if not is_new:
                 print(f"🔁 Ya analizado en versión {tver}: {title[:60]}")
@@ -433,13 +441,13 @@ def check_updates():
         if send_message(msg):
             count += 1
 
-    print(f"✅ Revisión terminada. {analyzed} hilos analizados, {count} avisos enviados.")
+    print(f"✅ Revisión terminada. {analyzed} juegos analizados, {count} avisos enviados.")
     save_mem(memory)
     print(f"💾 Memoria guardada ({len(memory)} IDs con versión).")
 
 
 if __name__ == "__main__":
-    print("🚀 Monitor F95 Español + Android - v12 (normalización robusta de versión)")
+    print("🚀 Monitor F95 Español + Android - v13 (migración de memoria + correcciones)")
     if not TOKEN or not CHAT_ID:
         print("❌ Faltan TELEGRAM_TOKEN o CHAT_ID")
         sys.exit(1)
