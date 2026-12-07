@@ -28,6 +28,7 @@ SPANISH_KW = ("spanish", "español", "espanol", "castellano")
 
 _last_req = 0.0
 _robots = {}
+_blocked = set()
 
 
 def load_mem():
@@ -68,6 +69,18 @@ def send_message(text):
         return False
 
 
+def route_key(url):
+    m = re.match(r'(https?://[^/]+)(/.*)?', url)
+    if not m:
+        return url
+    host, path = m.group(1), (m.group(2) or "/")
+    if "/threads/" in path:
+        return host + "/threads/"
+    if "/forums/" in path:
+        return host + "/forums/"
+    return host + "/"
+
+
 def robots_allow(url):
     m = re.match(r'(https?://[^/]+)', url)
     if not m:
@@ -87,10 +100,14 @@ def robots_allow(url):
         return True
 
 
-def fetch(session, url, tries=3):
+def fetch(session, url, tries=2):
     global _last_req
+    key = route_key(url)
+    if key in _blocked:
+        return None
     if not robots_allow(url):
         print(f"🚫 robots.txt disallow: {url}")
+        _blocked.add(key)
         return None
     for i in range(tries):
         wait = MIN_DELAY - (time.time() - _last_req)
@@ -101,7 +118,8 @@ def fetch(session, url, tries=3):
             r = session.get(url, headers=HEADERS, timeout=25)
             head = r.text[:2000].lower()
             if r.status_code == 403 or "just a moment" in head or "cf-chl" in head:
-                print(f"🛡️ Bloqueo Cloudflare en {url}")
+                print(f"🛡️ Cloudflare bloquea {key} → cortacircuitos activado")
+                _blocked.add(key)
                 return None
             if r.status_code in (429, 503):
                 print(f"⏳ HTTP {r.status_code}, esperando 8s...")
@@ -159,23 +177,6 @@ def discover_forums(session):
     return latest, games, extract_threads_html(soup)
 
 
-def collect_f95(session):
-    latest, games, home_threads = discover_forums(session)
-    for url in (latest, games):
-        if not url:
-            continue
-        r = fetch(session, url)
-        if r is not None and r.status_code == 200:
-            th = extract_threads_html(BeautifulSoup(r.text, 'html.parser'))
-            if th:
-                print(f"📋 Listado público F95: {url} ({len(th)} hilos)")
-                return th
-    if home_threads:
-        print(f"📋 Listado público F95: portada ({len(home_threads)} hilos)")
-        return home_threads
-    return {}
-
-
 def get_first_post(session, thread_url):
     r = fetch(session, thread_url)
     if r is None or r.status_code != 200 or "login" in r.url.lower():
@@ -207,17 +208,52 @@ def analyze_op(node):
     return has_spanish, has_android, ver, os_line, lang_line
 
 
-def collect_mirror(session):
-    r = fetch(session, MIRROR_URL)
-    if r is None or r.status_code != 200:
-        return []
-    soup = BeautifulSoup(r.text, 'html.parser')
+def try_f95(session):
+    """Devuelve (candidates, analyzed). analyzed==0 => F95 no utilizable desde esta IP."""
+    latest, games, home_threads = discover_forums(session)
+    listing = {}
+    for url in (latest, games):
+        if not url:
+            continue
+        r = fetch(session, url)
+        if r is not None and r.status_code == 200:
+            listing = extract_threads_html(BeautifulSoup(r.text, 'html.parser'))
+            if listing:
+                print(f"📋 Listado F95: {url} ({len(listing)} hilos)")
+                break
+    if not listing:
+        listing = home_threads
+        if listing:
+            print(f"📋 Listado F95: portada ({len(listing)} hilos)")
+    if not listing:
+        return [], 0
+
+    candidates, analyzed = [], 0
+    for pid, (title, link) in list(listing.items())[:MAX_PER_RUN]:
+        node = get_first_post(session, link)
+        if node is None:
+            continue
+        analyzed += 1
+        es, android, ver, os_line, lang_line = analyze_op(node)
+        print(f"🔍 {title[:60]} | OS: {os_line or '—'} | Lang: {lang_line or '—'} | ES={es} AND={android}")
+        if es and android and memory.get(pid) != ver:
+            candidates.append((pid, title, ver, os_line, lang_line, link, "F95 público"))
+    return candidates, analyzed
+
+
+def collect_mirror(session, pages=2):
     out, seen_urls = [], set()
-    for a in soup.find_all('a', href=True):
-        h, t = a['href'], a.get_text(strip=True)
-        if re.match(r'https://f95zone\.to\.it/[a-z0-9][a-z0-9-]+/$', h) and "[" in t and h not in seen_urls:
-            seen_urls.add(h)
-            out.append((h, t))
+    for p in range(1, pages + 1):
+        url = MIRROR_URL if p == 1 else MIRROR_URL + "page/" + str(p) + "/"
+        r = fetch(session, url)
+        if r is None or r.status_code != 200:
+            break
+        soup = BeautifulSoup(r.text, 'html.parser')
+        for a in soup.find_all('a', href=True):
+            h, t = a['href'], a.get_text(strip=True)
+            if re.match(r'https://f95zone\.to\.it/[a-z0-9][a-z0-9-]+/$', h) and "[" in t and h not in seen_urls:
+                seen_urls.add(h)
+                out.append((h, t))
     return out
 
 
@@ -240,36 +276,34 @@ def analyze_mirror(session, url):
     return pid, has_spanish, has_android, ver, os_line, lang_line, (f95 or url)
 
 
+def try_mirror(session):
+    candidates, analyzed = [], 0
+    items = collect_mirror(session)
+    if items:
+        print(f"📋 Listado mirror: {len(items)} juegos")
+    for url, title in items[:MAX_PER_RUN]:
+        res = analyze_mirror(session, url)
+        if res is None:
+            continue
+        analyzed += 1
+        pid, es, android, ver, os_line, lang_line, link = res
+        print(f"🔍 {title[:60]} | OS: {os_line or '—'} | Lang: {lang_line or '—'} | ES={es} AND={android}")
+        if es and android and memory.get(pid) != ver:
+            candidates.append((pid, title, ver, os_line, lang_line, link, "mirror"))
+    return candidates, analyzed
+
+
 def check_updates():
-    # CERO cookies: enviar xf_user desde IPs de datacenter dispara el código 2FA
-    # por correo (política de login desde dispositivo nuevo). Solo superficies públicas.
     print("🚫 Sin cookies (política de login nuevo dispositivo). Modo 100% público.")
     session = requests.Session()
     print(f"[{datetime.now().strftime('%H:%M:%S')}] 🔄 Revisando fuentes públicas...")
 
-    candidates = []
-    threads = collect_f95(session)
-    if threads:
-        for pid, (title, link) in list(threads.items())[:MAX_PER_RUN]:
-            node = get_first_post(session, link)
-            if node is None:
-                continue
-            es, android, ver, os_line, lang_line = analyze_op(node)
-            print(f"🔍 {title[:60]} | OS: {os_line or '—'} | Lang: {lang_line or '—'} | ES={es} AND={android}")
-            if es and android and memory.get(pid) != ver:
-                candidates.append((pid, title, ver, os_line, lang_line, link, "F95 público"))
-    else:
-        print("⚠️ F95 inaccesible desde esta IP: uso mirror f95zone.to.it")
-        for url, title in collect_mirror(session)[:MAX_PER_RUN]:
-            res = analyze_mirror(session, url)
-            if res is None:
-                continue
-            pid, es, android, ver, os_line, lang_line, link = res
-            print(f"🔍 {title[:60]} | OS: {os_line or '—'} | Lang: {lang_line or '—'} | ES={es} AND={android}")
-            if es and android and memory.get(pid) != ver:
-                candidates.append((pid, title, ver, os_line, lang_line, link, "mirror"))
+    candidates, analyzed = try_f95(session)
+    if analyzed == 0:
+        print("⚠️ F95 no analizable desde esta IP (Cloudflare en /threads/). Cambio a mirror.")
+        candidates, analyzed = try_mirror(session)
 
-    if not threads and not candidates:
+    if analyzed == 0:
         print("⚠️ Sin fuente accesible hoy (bloqueo de red). Se conserva la memoria.")
         save_mem(memory)
         return
@@ -287,13 +321,13 @@ def check_updates():
             memory[pid] = ver
             count += 1
 
-    print(f"✅ Revisión terminada. {count} avisos enviados.")
+    print(f"✅ Revisión terminada. {analyzed} hilos analizados, {count} avisos enviados.")
     save_mem(memory)
     print(f"💾 Memoria guardada ({len(memory)} IDs con versión).")
 
 
 if __name__ == "__main__":
-    print("🚀 Monitor F95 Español + Android - v5 (público, robots-aware, version-aware)")
+    print("🚀 Monitor F95 Español + Android - v6 (cortacircuitos + mirror automático)")
     if not TOKEN or not CHAT_ID:
         print("❌ Faltan TELEGRAM_TOKEN o CHAT_ID")
         sys.exit(1)
