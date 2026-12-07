@@ -25,6 +25,12 @@ HEADERS = {
 HOME_URL = "https://f95zone.to/"
 MIRROR_URL = "https://f95zone.to.it/"
 SPANISH_KW = ("spanish", "español", "espanol", "castellano")
+NON_GAME_TITLE = re.compile(
+    r'\b(index|indexes|indices|translation|translations|translator|translators|'
+    r'mod|mods|cheat|cheats|collection|collections|request|requests|guide|guides|'
+    r'tutorial|tutorials|rules|tool|tools|patch|patches|fix|fixes|save|saves|walkthrough)\b',
+    re.I
+)
 
 _last_req = 0.0
 _robots = {}
@@ -162,6 +168,18 @@ def field(text, name):
     return m.group(1).strip() if m else ""
 
 
+def game_gate(title, text):
+    """Solo hilos con plantilla oficial de juego de F95; fuera índices/mods/etc."""
+    if NON_GAME_TITLE.search(title or ""):
+        return False, "título de no-juego (índice/traducción/mod/etc.)"
+    has_os = bool(re.search(r'(?im)^\s*OS\s*:', text))
+    has_lang = bool(re.search(r'(?im)^\s*Language\s*:', text))
+    has_meta = bool(re.search(r'(?im)^\s*(Version|Thread Updated|Release Date)\s*:', text))
+    if not (has_os and has_lang and has_meta):
+        return False, "sin plantilla de juego (faltan OS/Language/Version)"
+    return True, ""
+
+
 def discover_forums(session):
     r = fetch(session, HOME_URL)
     if r is None or r.status_code != 200:
@@ -191,25 +209,26 @@ def get_first_post(session, thread_url):
     return node
 
 
-def analyze_op(node):
+def analyze_op(node, title):
     text = node.get_text("\n", strip=True)
+    ok, reason = game_gate(title, text)
+    if not ok:
+        return None, reason
     low = text.lower()
-    html = str(node).lower()
     os_line = field(text, "OS")
     lang_line = field(text, "Language")
     ver = field(text, "Version")
-    has_android = ("android" in os_line.lower()) if os_line else (bool(re.search(r'\bandroid\b', low)) or ".apk" in html)
-    has_spanish = any(k in lang_line.lower() for k in SPANISH_KW) if lang_line else False
+    has_android = "android" in os_line.lower()
+    has_spanish = any(k in lang_line.lower() for k in SPANISH_KW)
     if not has_spanish:
         has_spanish = any(k in low for k in SPANISH_KW)
     if not ver:
         mv = re.search(r'v?\d+\.\d+(?:\.\d+)*', low)
         ver = mv.group(0) if mv else "Desconocida"
-    return has_spanish, has_android, ver, os_line, lang_line
+    return (has_spanish, has_android, ver, os_line, lang_line), ""
 
 
 def try_f95(session):
-    """Devuelve (candidates, analyzed). analyzed==0 => F95 no utilizable desde esta IP."""
     latest, games, home_threads = discover_forums(session)
     listing = {}
     for url in (latest, games):
@@ -234,7 +253,11 @@ def try_f95(session):
         if node is None:
             continue
         analyzed += 1
-        es, android, ver, os_line, lang_line = analyze_op(node)
+        res, reason = analyze_op(node, title)
+        if res is None:
+            print(f"⏭️ Omitido ({reason}): {title[:60]}")
+            continue
+        es, android, ver, os_line, lang_line = res
         print(f"🔍 {title[:60]} | OS: {os_line or '—'} | Lang: {lang_line or '—'} | ES={es} AND={android}")
         if es and android and memory.get(pid) != ver:
             candidates.append((pid, title, ver, os_line, lang_line, link, "F95 público"))
@@ -257,19 +280,23 @@ def collect_mirror(session, pages=2):
     return out
 
 
-def analyze_mirror(session, url):
+def analyze_mirror(session, url, title):
     r = fetch(session, url)
     if r is None or r.status_code != 200:
         return None
     text = BeautifulSoup(r.text, 'html.parser').get_text("\n", strip=True)
+    ok, reason = game_gate(title, text)
+    if not ok:
+        print(f"⏭️ Omitido mirror ({reason}): {title[:60]}")
+        return None
     os_line = field(text, "OS")
     lang_line = field(text, "Language")
     ver = field(text, "Version")
     m = re.search(r'https://f95zone\.to/threads/[^"\s<>]+?\.\d+', r.text)
     f95 = m.group(0) if m else ""
     pid = re.search(r'\.(\d+)', f95).group(1) if f95 else "mirror:" + url.rstrip('/').split('/')[-1]
-    has_android = "android" in os_line.lower() if os_line else False
-    has_spanish = any(k in lang_line.lower() for k in SPANISH_KW) if lang_line else False
+    has_android = "android" in os_line.lower()
+    has_spanish = any(k in lang_line.lower() for k in SPANISH_KW)
     if not ver:
         mv = re.search(r'v?\d+\.\d+(?:\.\d+)*', text.lower())
         ver = mv.group(0) if mv else "Desconocida"
@@ -282,7 +309,7 @@ def try_mirror(session):
     if items:
         print(f"📋 Listado mirror: {len(items)} juegos")
     for url, title in items[:MAX_PER_RUN]:
-        res = analyze_mirror(session, url)
+        res = analyze_mirror(session, url, title)
         if res is None:
             continue
         analyzed += 1
@@ -327,7 +354,7 @@ def check_updates():
 
 
 if __name__ == "__main__":
-    print("🚀 Monitor F95 Español + Android - v6 (cortacircuitos + mirror automático)")
+    print("🚀 Monitor F95 Español + Android - v7 (puerta de plantilla de juego)")
     if not TOKEN or not CHAT_ID:
         print("❌ Faltan TELEGRAM_TOKEN o CHAT_ID")
         sys.exit(1)
