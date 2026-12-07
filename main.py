@@ -2,10 +2,10 @@ import requests
 import os
 import json
 import sys
-from datetime import datetime
-from bs4 import BeautifulSoup
 import re
 import time
+from datetime import datetime
+from bs4 import BeautifulSoup
 
 TOKEN = os.getenv("TELEGRAM_TOKEN")
 CHAT_ID = os.getenv("CHAT_ID")
@@ -21,13 +21,8 @@ HEADERS = {
 }
 
 WN_URL = "https://f95zone.to/whats-new/posts/?type=post"
+SPANISH_KW = ("spanish", "español", "espanol", "castellano")
 
-# Dominios de alojamiento de archivos que queremos capturar
-FILE_HOSTS = [
-    'datanodes.to', 'pixeldrain.com', 'mediafire.com', 'gofile.io', 
-    'mega.nz', '1fichier.com', 'dropbox.com', 'workupload.com', 
-    'krakenfiles.com', 'qiwi.gg', 'uploadhaven.com'
-]
 
 def load_seen():
     try:
@@ -36,16 +31,19 @@ def load_seen():
     except (FileNotFoundError, json.JSONDecodeError):
         return set()
 
+
 def save_seen(seen_set):
     with open(MEMORY_FILE, "w") as f:
         json.dump(list(seen_set)[-MAX_MEMORY:], f)
 
+
 seen_posts = load_seen()
+
 
 def send_message(text):
     try:
         url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
-        payload = {"chat_id": CHAT_ID, "text": text, "parse_mode": "HTML", "disable_web_page_preview": False}
+        payload = {"chat_id": CHAT_ID, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True}
         response = requests.post(url, json=payload, timeout=10)
         if response.status_code == 200:
             print("✅ Enviado a Telegram")
@@ -57,43 +55,19 @@ def send_message(text):
         print(f"❌ Excepción enviando mensaje: {e}")
         return False
 
-def get_thread_details(session, thread_url):
-    try:
-        r = session.get(thread_url, headers=HEADERS, timeout=20)
-        if r.status_code != 200:
-            return False, False, "Desconocida", thread_url
-            
-        soup = BeautifulSoup(r.text, 'html.parser')
-        text_lower = soup.get_text().lower()
-        
-        has_spanish = any(kw in text_lower for kw in ["spanish", "español", "castellano", "traducido al español", "parche español"])
-        has_android = ("android" in text_lower) or (".apk" in text_lower)
-        
-        version_match = re.search(r'v?(\d+\.\d+(?:\.\d+)?)', text_lower)
-        version = version_match.group(0) if version_match else "Desconocida"
-        
-        # Buscar el primer enlace de descarga válido en el hilo
-        download_link = thread_url # Por defecto, usamos el hilo si no encontramos otro
-        for a in soup.find_all('a', href=True):
-            href = a['href'].lower()
-            if any(domain in href for domain in FILE_HOSTS):
-                # Aseguramos que sea URL absoluta
-                if href.startswith('http'):
-                    download_link = href
-                elif href.startswith('//'):
-                    download_link = "https:" + href
-                else:
-                    download_link = "https://f95zone.to" + href
-                break
-                
-        return has_spanish, has_android, version, download_link
-    except Exception:
-        return False, False, "Desconocida", thread_url
+
+def norm_thread_url(href):
+    """Siempre al PRIMER post: elimina /page-N, /unread y #post-XXXX."""
+    m = re.search(r'(/threads/[^/]+?\.\d+)', href)
+    if not m:
+        return None
+    return "https://f95zone.to" + m.group(1) + "/"
+
 
 def extract_threads(soup):
     found = {}
     for a in soup.find_all('a', href=True):
-        m = re.search(r'/threads/[^/]+\.(\d+)', a['href'])
+        m = re.search(r'/threads/[^/]+?\.(\d+)', a['href'])
         if not m:
             continue
         pid = m.group(1)
@@ -101,11 +75,66 @@ def extract_threads(soup):
         if not title or len(title) < 3:
             continue
         if pid not in found:
-            link = a['href']
-            if link.startswith('/'):
-                link = "https://f95zone.to" + link
-            found[pid] = (title, link)
+            link = norm_thread_url(a['href'])
+            if link:
+                found[pid] = (title, link)
     return found
+
+
+def get_first_post(session, thread_url):
+    """Descarga el hilo y devuelve SOLO el primer post, sin firmas ni citas."""
+    r = session.get(thread_url, headers=HEADERS, timeout=25)
+    if r.status_code != 200:
+        print(f"❌ HTTP {r.status_code} en {thread_url}")
+        return None
+    if "login" in r.url.lower():
+        print("❌ CRÍTICO: F95Zone redirigió al login. La cookie expiró.")
+        sys.exit(1)
+    soup = BeautifulSoup(r.text, 'html.parser')
+    posts = soup.select('article.message--post')
+    node = posts[0] if posts else soup.select_one('div.bbWrapper')
+    if node is None:
+        return None
+    for junk in node.select('.message-signature, blockquote.bbCodeBlock--quote, .bbCodeBlock--quote, .message-lastEdit'):
+        junk.decompose()
+    return node
+
+
+def field(op_text, name):
+    m = re.search(r'(?im)^\s*' + name + r'\s*:\s*(.+)$', op_text)
+    return m.group(1).strip() if m else ""
+
+
+def analyze(node):
+    op_text = node.get_text("\n", strip=True)
+    op_lower = op_text.lower()
+    op_html = str(node).lower()
+
+    os_line = field(op_text, "OS")
+    lang_line = field(op_text, "Language")
+    ver_line = field(op_text, "Version")
+
+    # Fuente de verdad: campos oficiales del primer post.
+    if os_line:
+        has_android = "android" in os_line.lower()
+    else:
+        has_android = bool(re.search(r'\bandroid\b', op_lower)) or ".apk" in op_html
+
+    if lang_line:
+        has_spanish = any(k in lang_line.lower() for k in SPANISH_KW)
+    else:
+        has_spanish = False
+    # Traducciones / Extras DENTRO del primer post (spoiler Translations, enlaces de traducción).
+    if not has_spanish:
+        has_spanish = any(k in op_lower for k in SPANISH_KW)
+
+    version = ver_line if ver_line else ""
+    if not version:
+        mv = re.search(r'v?\d+\.\d+(?:\.\d+)*', op_lower)
+        version = mv.group(0) if mv else "Desconocida"
+
+    return has_spanish, has_android, version, os_line, lang_line
+
 
 def check_updates():
     if not F95_COOKIE:
@@ -119,11 +148,9 @@ def check_updates():
     try:
         print(f"[{datetime.now().strftime('%H:%M:%S')}] 🔄 Revisando F95Zone (What's New - Posts)...")
         r = session.get(WN_URL, headers=HEADERS, timeout=25)
-
         if r.status_code != 200:
             print(f"❌ CRÍTICO: F95Zone devolvió HTTP {r.status_code}.")
             sys.exit(1)
-
         if "login" in r.url.lower():
             print("❌ CRÍTICO: F95Zone redirigió al login. La cookie expiró.")
             sys.exit(1)
@@ -136,22 +163,25 @@ def check_updates():
         for pid, (title, link) in threads.items():
             if pid in seen_posts:
                 continue
-            print(f"🔍 Analizando: {title[:60]}...")
-            has_spanish, has_android, version, download_link = get_thread_details(session, link)
-            
+            print(f"🔍 Analizando (primer post): {title[:60]}...")
+            node = get_first_post(session, link)
+            if node is None:
+                continue
+            has_spanish, has_android, version, os_line, lang_line = analyze(node)
+            print(f"   OS oficial: {os_line or '—'} | Language oficial: {lang_line or '—'} | ES={has_spanish} AND={has_android}")
+
             if has_spanish and has_android:
                 print(f"🎯 ¡ESPAÑOL + ANDROID DETECTADO!: {title}")
-                
-                # Construimos el mensaje con el enlace de descarga extraído
                 msg = (f"<b>📱 Nuevo/Actualizado en Español (Android)</b>\n\n"
                        f"<b>{title}</b>\n"
-                       f"📌 Versión: {version}\n\n"
-                       f"🔗 <a href='{download_link}'>📥 ENLACE DE DESCARGA</a>\n"
-                       f"📝 <a href='{link}'>Ver hilo en F95Zone</a>")
-                
+                       f"📌 Versión: {version}\n"
+                       f"📱 SO (F95): {os_line or '—'}\n"
+                       f"🌐 Idioma (F95): {lang_line or '—'}\n\n"
+                       f"🔗 <a href='{link}'>Ver hilo en F95Zone</a>")
                 if send_message(msg):
                     seen_posts.add(pid)
                     count += 1
+            time.sleep(1.0)
 
         print(f"✅ Revisión terminada. Encontrados {count} juegos nuevos.")
         save_seen(seen_posts)
@@ -161,8 +191,9 @@ def check_updates():
         print(f"❌ Error general no manejado: {e}")
         sys.exit(1)
 
+
 if __name__ == "__main__":
-    print("🚀 Monitor F95 Español + Android - Versión con Extracción de Enlace de Descarga")
+    print("🚀 Monitor F95 Español + Android - v2 (campos oficiales del primer post)")
     if not TOKEN or not CHAT_ID:
         print("❌ Faltan TELEGRAM_TOKEN o CHAT_ID")
         sys.exit(1)
