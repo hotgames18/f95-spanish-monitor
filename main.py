@@ -11,8 +11,8 @@ from bs4 import BeautifulSoup
 TOKEN = os.getenv("TELEGRAM_TOKEN")
 CHAT_ID = os.getenv("CHAT_ID")
 MEMORY_FILE = "memoria.json"
-MAX_MEMORY = 800
-MAX_PER_RUN = 25
+MAX_MEMORY = 1200
+MAX_FETCH_PER_RUN = 30
 MIN_DELAY = 1.2
 
 HEADERS = {
@@ -31,6 +31,9 @@ NON_GAME_TITLE = re.compile(
     r'tutorial|tutorials|rules|tool|tools|patch|patches|fix|fixes|save|saves|walkthrough)\b',
     re.I
 )
+FIELD_STOP = (r'(?=^\s*(?:OS|Language|Version|Thread Updated|Release Date|Developer|'
+              r'Censored|Genre|Translations|Extras|DOWNLOAD|Installation|Changelog|'
+              r'Developer Notes)\s*:|\Z)')
 
 _last_req = 0.0
 _robots = {}
@@ -163,13 +166,21 @@ def extract_threads_html(soup):
     return found
 
 
-def field(text, name):
-    m = re.search(r'(?im)^\s*' + name + r'\s*:\s*(.+)$', text)
-    return m.group(1).strip() if m else ""
+def field_block(text, name):
+    m = re.search(r'(?ims)^\s*' + name + r'\s*:\s*(.*?)' + FIELD_STOP, text)
+    if not m:
+        return ""
+    return re.sub(r'\s+', ' ', m.group(1)).strip()
+
+
+def title_version(title):
+    for br in re.findall(r'\[([^\]]+)\]', title):
+        if re.search(r'\d', br):
+            return br.strip()
+    return ""
 
 
 def game_gate(title, text):
-    """Solo hilos con plantilla oficial de juego de F95; fuera índices/mods/etc."""
     if NON_GAME_TITLE.search(title or ""):
         return False, "título de no-juego (índice/traducción/mod/etc.)"
     has_os = bool(re.search(r'(?im)^\s*OS\s*:', text))
@@ -209,22 +220,18 @@ def get_first_post(session, thread_url):
     return node
 
 
-def analyze_op(node, title):
-    text = node.get_text("\n", strip=True)
+def evaluate(text, title):
     ok, reason = game_gate(title, text)
     if not ok:
         return None, reason
     low = text.lower()
-    os_line = field(text, "OS")
-    lang_line = field(text, "Language")
-    ver = field(text, "Version")
+    os_line = field_block(text, "OS")
+    lang_line = field_block(text, "Language")
+    ver = field_block(text, "Version") or title_version(title) or "Desconocida"
     has_android = "android" in os_line.lower()
     has_spanish = any(k in lang_line.lower() for k in SPANISH_KW)
     if not has_spanish:
         has_spanish = any(k in low for k in SPANISH_KW)
-    if not ver:
-        mv = re.search(r'v?\d+\.\d+(?:\.\d+)*', low)
-        ver = mv.group(0) if mv else "Desconocida"
     return (has_spanish, has_android, ver, os_line, lang_line), ""
 
 
@@ -247,24 +254,33 @@ def try_f95(session):
     if not listing:
         return [], 0
 
-    candidates, analyzed = [], 0
-    for pid, (title, link) in list(listing.items())[:MAX_PER_RUN]:
+    candidates, analyzed, fetched = [], 0, 0
+    for pid, (title, link) in listing.items():
+        if fetched >= MAX_FETCH_PER_RUN:
+            break
+        tver = title_version(title)
+        if tver and memory.get(pid) == tver:
+            continue
         node = get_first_post(session, link)
         if node is None:
             continue
+        fetched += 1
         analyzed += 1
-        res, reason = analyze_op(node, title)
+        res, reason = evaluate(node.get_text("\n", strip=True), title)
         if res is None:
             print(f"⏭️ Omitido ({reason}): {title[:60]}")
             continue
         es, android, ver, os_line, lang_line = res
         print(f"🔍 {title[:60]} | OS: {os_line or '—'} | Lang: {lang_line or '—'} | ES={es} AND={android}")
-        if es and android and memory.get(pid) != ver:
-            candidates.append((pid, title, ver, os_line, lang_line, link, "F95 público"))
+        if es and android:
+            if memory.get(pid) == ver:
+                print(f"🔁 Ya avisado en versión {ver}: {title[:60]}")
+            else:
+                candidates.append((pid, title, ver, os_line, lang_line, link, "F95 público"))
     return candidates, analyzed
 
 
-def collect_mirror(session, pages=2):
+def collect_mirror(session, pages=3):
     out, seen_urls = [], set()
     for p in range(1, pages + 1):
         url = MIRROR_URL if p == 1 else MIRROR_URL + "page/" + str(p) + "/"
@@ -280,43 +296,41 @@ def collect_mirror(session, pages=2):
     return out
 
 
-def analyze_mirror(session, url, title):
-    r = fetch(session, url)
-    if r is None or r.status_code != 200:
-        return None
-    text = BeautifulSoup(r.text, 'html.parser').get_text("\n", strip=True)
-    ok, reason = game_gate(title, text)
-    if not ok:
-        print(f"⏭️ Omitido mirror ({reason}): {title[:60]}")
-        return None
-    os_line = field(text, "OS")
-    lang_line = field(text, "Language")
-    ver = field(text, "Version")
-    m = re.search(r'https://f95zone\.to/threads/[^"\s<>]+?\.\d+', r.text)
-    f95 = m.group(0) if m else ""
-    pid = re.search(r'\.(\d+)', f95).group(1) if f95 else "mirror:" + url.rstrip('/').split('/')[-1]
-    has_android = "android" in os_line.lower()
-    has_spanish = any(k in lang_line.lower() for k in SPANISH_KW)
-    if not ver:
-        mv = re.search(r'v?\d+\.\d+(?:\.\d+)*', text.lower())
-        ver = mv.group(0) if mv else "Desconocida"
-    return pid, has_spanish, has_android, ver, os_line, lang_line, (f95 or url)
-
-
 def try_mirror(session):
-    candidates, analyzed = [], 0
+    candidates, analyzed, fetched, skipped = [], 0, 0, 0
     items = collect_mirror(session)
     if items:
         print(f"📋 Listado mirror: {len(items)} juegos")
-    for url, title in items[:MAX_PER_RUN]:
-        res = analyze_mirror(session, url, title)
-        if res is None:
+    for url, title in items:
+        if fetched >= MAX_FETCH_PER_RUN:
+            print(f"⏸️ Límite de {MAX_FETCH_PER_RUN} páginas nuevas por run; el resto se revisa en el siguiente.")
+            break
+        slug = "mirror:" + url.rstrip('/').split('/')[-1]
+        tver = title_version(title)
+        if tver and memory.get(slug) == tver:
+            skipped += 1
             continue
+        r = fetch(session, url)
+        if r is None or r.status_code != 200:
+            continue
+        fetched += 1
         analyzed += 1
-        pid, es, android, ver, os_line, lang_line, link = res
+        text = BeautifulSoup(r.text, 'html.parser').get_text("\n", strip=True)
+        res, reason = evaluate(text, title)
+        if res is None:
+            print(f"⏭️ Omitido mirror ({reason}): {title[:60]}")
+            continue
+        es, android, ver, os_line, lang_line = res
+        m = re.search(r'https://f95zone\.to/threads/[^"\s<>]+?\.\d+', r.text)
+        link = m.group(0) if m else url
         print(f"🔍 {title[:60]} | OS: {os_line or '—'} | Lang: {lang_line or '—'} | ES={es} AND={android}")
-        if es and android and memory.get(pid) != ver:
-            candidates.append((pid, title, ver, os_line, lang_line, link, "mirror"))
+        if es and android:
+            if memory.get(slug) == ver:
+                print(f"🔁 Ya avisado en versión {ver}: {title[:60]}")
+            else:
+                candidates.append((slug, title, ver, os_line, lang_line, link, "mirror"))
+    if skipped:
+        print(f"🔁 {skipped} juegos sin cambios de versión (no se re-descargan).")
     return candidates, analyzed
 
 
@@ -335,6 +349,7 @@ def check_updates():
         save_mem(memory)
         return
 
+    print(f"🎯 Candidatos a aviso: {len(candidates)}")
     count = 0
     for pid, title, ver, os_line, lang_line, link, mode in candidates:
         msg = (f"<b>📱 Nuevo/Actualizado en Español (Android)</b>\n\n"
@@ -354,7 +369,7 @@ def check_updates():
 
 
 if __name__ == "__main__":
-    print("🚀 Monitor F95 Español + Android - v7 (puerta de plantilla de juego)")
+    print("🚀 Monitor F95 Español + Android - v8 (idioma multilínea, sin inanición, supresión visible)")
     if not TOKEN or not CHAT_ID:
         print("❌ Faltan TELEGRAM_TOKEN o CHAT_ID")
         sys.exit(1)
