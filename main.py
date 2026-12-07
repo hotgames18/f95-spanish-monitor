@@ -5,13 +5,15 @@ import sys
 import re
 import time
 from datetime import datetime
+from urllib.robotparser import RobotFileParser
 from bs4 import BeautifulSoup
 
 TOKEN = os.getenv("TELEGRAM_TOKEN")
 CHAT_ID = os.getenv("CHAT_ID")
-F95_COOKIE = os.getenv("F95_COOKIE")
 MEMORY_FILE = "memoria.json"
-MAX_MEMORY = 500
+MAX_MEMORY = 800
+MAX_PER_RUN = 25
+MIN_DELAY = 1.2
 
 HEADERS = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
@@ -20,47 +22,87 @@ HEADERS = {
     'Cache-Control': 'no-cache'
 }
 
-WN_URL = "https://f95zone.to/whats-new/posts/?type=post"
-RSS_URL = "https://f95zone.to/forums/-/index.rss"
+HOME_URL = "https://f95zone.to/"
+MIRROR_URL = "https://f95zone.to.it/"
 SPANISH_KW = ("spanish", "español", "espanol", "castellano")
 
+_last_req = 0.0
+_robots = {}
 
-def load_seen():
+
+def load_mem():
     try:
         with open(MEMORY_FILE, "r") as f:
-            return set(json.load(f))
+            data = json.load(f)
+        if isinstance(data, dict):
+            return data
+        if isinstance(data, list):
+            return {pid: "" for pid in data}
     except (FileNotFoundError, json.JSONDecodeError):
-        return set()
+        pass
+    return {}
 
 
-def save_seen(seen_set):
+def save_mem(mem):
+    mem = dict(list(mem.items())[-MAX_MEMORY:])
     with open(MEMORY_FILE, "w") as f:
-        json.dump(list(seen_set)[-MAX_MEMORY:], f)
+        json.dump(mem, f)
 
 
-seen_posts = load_seen()
+memory = load_mem()
 
 
 def send_message(text):
     try:
         url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
         payload = {"chat_id": CHAT_ID, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True}
-        response = requests.post(url, json=payload, timeout=10)
-        if response.status_code == 200:
+        r = requests.post(url, json=payload, timeout=10)
+        if r.status_code == 200:
             print("✅ Enviado a Telegram")
             time.sleep(2.5)
             return True
-        print(f"❌ Error Telegram: {response.status_code}")
+        print(f"❌ Error Telegram: {r.status_code}")
         return False
     except Exception as e:
         print(f"❌ Excepción enviando mensaje: {e}")
         return False
 
 
+def robots_allow(url):
+    m = re.match(r'(https?://[^/]+)', url)
+    if not m:
+        return True
+    host = m.group(1)
+    if host not in _robots:
+        rp = RobotFileParser()
+        try:
+            r = requests.get(host + "/robots.txt", headers=HEADERS, timeout=15)
+            rp.parse(r.text.splitlines() if r.status_code == 200 else [])
+        except Exception:
+            rp.parse([])
+        _robots[host] = rp
+    try:
+        return _robots[host].can_fetch("*", url)
+    except Exception:
+        return True
+
+
 def fetch(session, url, tries=3):
+    global _last_req
+    if not robots_allow(url):
+        print(f"🚫 robots.txt disallow: {url}")
+        return None
     for i in range(tries):
+        wait = MIN_DELAY - (time.time() - _last_req)
+        if wait > 0:
+            time.sleep(wait)
+        _last_req = time.time()
         try:
             r = session.get(url, headers=HEADERS, timeout=25)
+            head = r.text[:2000].lower()
+            if r.status_code == 403 or "just a moment" in head or "cf-chl" in head:
+                print(f"🛡️ Bloqueo Cloudflare en {url}")
+                return None
             if r.status_code in (429, 503):
                 print(f"⏳ HTTP {r.status_code}, esperando 8s...")
                 time.sleep(8)
@@ -72,15 +114,13 @@ def fetch(session, url, tries=3):
     return None
 
 
-def is_login_redirect(r):
-    return r is not None and "login" in r.url.lower()
+def abs_url(href):
+    return "https://f95zone.to" + href if href.startswith("/") else href
 
 
 def norm_thread_url(href):
     m = re.search(r'(/threads/[^/]+?\.\d+)', href)
-    if not m:
-        return None
-    return "https://f95zone.to" + m.group(1) + "/"
+    return "https://f95zone.to" + m.group(1) + "/" if m else None
 
 
 def extract_threads_html(soup):
@@ -91,66 +131,54 @@ def extract_threads_html(soup):
             continue
         pid = m.group(1)
         title = a.get_text(strip=True)
-        if not title or len(title) < 3:
+        if not title or len(title) < 3 or pid in found:
             continue
-        if pid not in found:
-            link = norm_thread_url(a['href'])
-            if link:
-                found[pid] = (title, link)
+        link = norm_thread_url(a['href'])
+        if link:
+            found[pid] = (title, link)
     return found
 
 
-def extract_threads_rss(text):
-    found = {}
-    soup = BeautifulSoup(text, 'html.parser')
-    for item in soup.find_all('item'):
-        t = item.find('title')
-        l = item.find('link')
-        if not t or not l:
+def field(text, name):
+    m = re.search(r'(?im)^\s*' + name + r'\s*:\s*(.+)$', text)
+    return m.group(1).strip() if m else ""
+
+
+def discover_forums(session):
+    r = fetch(session, HOME_URL)
+    if r is None or r.status_code != 200:
+        return None, None, {}
+    soup = BeautifulSoup(r.text, 'html.parser')
+    latest = games = None
+    for a in soup.find_all('a', href=True):
+        t = a.get_text(strip=True)
+        if t == "Latest Games & Updates" and "/forums/" in a['href']:
+            latest = abs_url(a['href'])
+        elif t == "Games" and "/forums/" in a['href']:
+            games = abs_url(a['href'])
+    return latest, games, extract_threads_html(soup)
+
+
+def collect_f95(session):
+    latest, games, home_threads = discover_forums(session)
+    for url in (latest, games):
+        if not url:
             continue
-        title = t.get_text(strip=True)
-        href = l.get_text(strip=True)
-        m = re.search(r'/threads/[^/]+?\.(\d+)', href)
-        if not m or not title:
-            continue
-        pid = m.group(1)
-        if pid not in found:
-            link = norm_thread_url(href)
-            if link:
-                found[pid] = (title, link)
-    return found
-
-
-def collect_threads(session):
-    """Vía autenticada si la cookie sirve; si no, RSS público. Nunca muere por la cookie."""
-    if F95_COOKIE:
-        session.cookies.set('xf_user', F95_COOKIE)
-        session.cookies.set('xf_nojs', '0')
-        r = fetch(session, WN_URL)
-        if r is not None and r.status_code == 200 and not is_login_redirect(r):
-            print("🔐 Modo cookie: whats-new aceptado.")
-            return extract_threads_html(BeautifulSoup(r.text, 'html.parser')), "cookie"
-        print("⚠️ Cookie rechazada o whats-new privado: cambio a modo invitado (RSS público).")
-    else:
-        print("ℹ️ Sin F95_COOKIE: modo invitado (RSS público).")
-
-    r = fetch(session, RSS_URL)
-    if r is not None and r.status_code == 200:
-        threads = extract_threads_rss(r.text)
-        if threads:
-            print(f"📡 Modo invitado: {len(threads)} hilos desde RSS.")
-            return threads, "invitado (RSS)"
-    print("❌ No se pudo obtener ningún listado de hilos (red o bloqueo).")
-    return {}, "sin fuente"
+        r = fetch(session, url)
+        if r is not None and r.status_code == 200:
+            th = extract_threads_html(BeautifulSoup(r.text, 'html.parser'))
+            if th:
+                print(f"📋 Listado público F95: {url} ({len(th)} hilos)")
+                return th
+    if home_threads:
+        print(f"📋 Listado público F95: portada ({len(home_threads)} hilos)")
+        return home_threads
+    return {}
 
 
 def get_first_post(session, thread_url):
     r = fetch(session, thread_url)
-    if r is None or r.status_code != 200:
-        print(f"❌ No accesible: {thread_url}")
-        return None
-    if is_login_redirect(r):
-        print(f"⚠️ Hilo privado, se omite: {thread_url}")
+    if r is None or r.status_code != 200 or "login" in r.url.lower():
         return None
     soup = BeautifulSoup(r.text, 'html.parser')
     posts = soup.select('article.message--post')
@@ -162,82 +190,110 @@ def get_first_post(session, thread_url):
     return node
 
 
-def field(op_text, name):
-    m = re.search(r'(?im)^\s*' + name + r'\s*:\s*(.+)$', op_text)
-    return m.group(1).strip() if m else ""
-
-
-def analyze(node):
-    op_text = node.get_text("\n", strip=True)
-    op_lower = op_text.lower()
-    op_html = str(node).lower()
-
-    os_line = field(op_text, "OS")
-    lang_line = field(op_text, "Language")
-    ver_line = field(op_text, "Version")
-
-    if os_line:
-        has_android = "android" in os_line.lower()
-    else:
-        has_android = bool(re.search(r'\bandroid\b', op_lower)) or ".apk" in op_html
-
-    if lang_line:
-        has_spanish = any(k in lang_line.lower() for k in SPANISH_KW)
-    else:
-        has_spanish = False
+def analyze_op(node):
+    text = node.get_text("\n", strip=True)
+    low = text.lower()
+    html = str(node).lower()
+    os_line = field(text, "OS")
+    lang_line = field(text, "Language")
+    ver = field(text, "Version")
+    has_android = ("android" in os_line.lower()) if os_line else (bool(re.search(r'\bandroid\b', low)) or ".apk" in html)
+    has_spanish = any(k in lang_line.lower() for k in SPANISH_KW) if lang_line else False
     if not has_spanish:
-        has_spanish = any(k in op_lower for k in SPANISH_KW)
+        has_spanish = any(k in low for k in SPANISH_KW)
+    if not ver:
+        mv = re.search(r'v?\d+\.\d+(?:\.\d+)*', low)
+        ver = mv.group(0) if mv else "Desconocida"
+    return has_spanish, has_android, ver, os_line, lang_line
 
-    version = ver_line if ver_line else ""
-    if not version:
-        mv = re.search(r'v?\d+\.\d+(?:\.\d+)*', op_lower)
-        version = mv.group(0) if mv else "Desconocida"
 
-    return has_spanish, has_android, version, os_line, lang_line
+def collect_mirror(session):
+    r = fetch(session, MIRROR_URL)
+    if r is None or r.status_code != 200:
+        return []
+    soup = BeautifulSoup(r.text, 'html.parser')
+    out, seen_urls = [], set()
+    for a in soup.find_all('a', href=True):
+        h, t = a['href'], a.get_text(strip=True)
+        if re.match(r'https://f95zone\.to\.it/[a-z0-9][a-z0-9-]+/$', h) and "[" in t and h not in seen_urls:
+            seen_urls.add(h)
+            out.append((h, t))
+    return out
+
+
+def analyze_mirror(session, url):
+    r = fetch(session, url)
+    if r is None or r.status_code != 200:
+        return None
+    text = BeautifulSoup(r.text, 'html.parser').get_text("\n", strip=True)
+    os_line = field(text, "OS")
+    lang_line = field(text, "Language")
+    ver = field(text, "Version")
+    m = re.search(r'https://f95zone\.to/threads/[^"\s<>]+?\.\d+', r.text)
+    f95 = m.group(0) if m else ""
+    pid = re.search(r'\.(\d+)', f95).group(1) if f95 else "mirror:" + url.rstrip('/').split('/')[-1]
+    has_android = "android" in os_line.lower() if os_line else False
+    has_spanish = any(k in lang_line.lower() for k in SPANISH_KW) if lang_line else False
+    if not ver:
+        mv = re.search(r'v?\d+\.\d+(?:\.\d+)*', text.lower())
+        ver = mv.group(0) if mv else "Desconocida"
+    return pid, has_spanish, has_android, ver, os_line, lang_line, (f95 or url)
 
 
 def check_updates():
+    # CERO cookies: enviar xf_user desde IPs de datacenter dispara el código 2FA
+    # por correo (política de login desde dispositivo nuevo). Solo superficies públicas.
+    print("🚫 Sin cookies (política de login nuevo dispositivo). Modo 100% público.")
     session = requests.Session()
-    print(f"[{datetime.now().strftime('%H:%M:%S')}] 🔄 Revisando F95Zone...")
-    threads, mode = collect_threads(session)
-    if not threads:
-        print("✅ Nada que revisar esta vez.")
-        save_seen(seen_posts)
+    print(f"[{datetime.now().strftime('%H:%M:%S')}] 🔄 Revisando fuentes públicas...")
+
+    candidates = []
+    threads = collect_f95(session)
+    if threads:
+        for pid, (title, link) in list(threads.items())[:MAX_PER_RUN]:
+            node = get_first_post(session, link)
+            if node is None:
+                continue
+            es, android, ver, os_line, lang_line = analyze_op(node)
+            print(f"🔍 {title[:60]} | OS: {os_line or '—'} | Lang: {lang_line or '—'} | ES={es} AND={android}")
+            if es and android and memory.get(pid) != ver:
+                candidates.append((pid, title, ver, os_line, lang_line, link, "F95 público"))
+    else:
+        print("⚠️ F95 inaccesible desde esta IP: uso mirror f95zone.to.it")
+        for url, title in collect_mirror(session)[:MAX_PER_RUN]:
+            res = analyze_mirror(session, url)
+            if res is None:
+                continue
+            pid, es, android, ver, os_line, lang_line, link = res
+            print(f"🔍 {title[:60]} | OS: {os_line or '—'} | Lang: {lang_line or '—'} | ES={es} AND={android}")
+            if es and android and memory.get(pid) != ver:
+                candidates.append((pid, title, ver, os_line, lang_line, link, "mirror"))
+
+    if not threads and not candidates:
+        print("⚠️ Sin fuente accesible hoy (bloqueo de red). Se conserva la memoria.")
+        save_mem(memory)
         return
 
-    print(f"🔍 {len(threads)} hilos recientes ({mode}).")
     count = 0
-    for pid, (title, link) in threads.items():
-        if pid in seen_posts:
-            continue
-        print(f"🔍 Analizando (primer post): {title[:60]}...")
-        node = get_first_post(session, link)
-        if node is None:
-            continue
-        has_spanish, has_android, version, os_line, lang_line = analyze(node)
-        print(f"   OS oficial: {os_line or '—'} | Language oficial: {lang_line or '—'} | ES={has_spanish} AND={has_android}")
+    for pid, title, ver, os_line, lang_line, link, mode in candidates:
+        msg = (f"<b>📱 Nuevo/Actualizado en Español (Android)</b>\n\n"
+               f"<b>{title}</b>\n"
+               f"📌 Versión: {ver}\n"
+               f"📱 SO: {os_line or '—'}\n"
+               f"🌐 Idioma: {lang_line or '—'}\n"
+               f"🔎 Fuente: {mode}\n\n"
+               f"🔗 <a href='{link}'>Ver hilo</a>")
+        if send_message(msg):
+            memory[pid] = ver
+            count += 1
 
-        if has_spanish and has_android:
-            print(f"🎯 ¡ESPAÑOL + ANDROID DETECTADO!: {title}")
-            msg = (f"<b>📱 Nuevo/Actualizado en Español (Android)</b>\n\n"
-                   f"<b>{title}</b>\n"
-                   f"📌 Versión: {version}\n"
-                   f"📱 SO (F95): {os_line or '—'}\n"
-                   f"🌐 Idioma (F95): {lang_line or '—'}\n"
-                   f"🔎 Fuente: {mode}\n\n"
-                   f"🔗 <a href='{link}'>Ver hilo en F95Zone</a>")
-            if send_message(msg):
-                seen_posts.add(pid)
-                count += 1
-        time.sleep(1.0)
-
-    print(f"✅ Revisión terminada. Encontrados {count} juegos nuevos.")
-    save_seen(seen_posts)
-    print(f"💾 Memoria guardada ({len(seen_posts)} IDs).")
+    print(f"✅ Revisión terminada. {count} avisos enviados.")
+    save_mem(memory)
+    print(f"💾 Memoria guardada ({len(memory)} IDs con versión).")
 
 
 if __name__ == "__main__":
-    print("🚀 Monitor F95 Español + Android - v3 (cookie opcional + campos oficiales)")
+    print("🚀 Monitor F95 Español + Android - v5 (público, robots-aware, version-aware)")
     if not TOKEN or not CHAT_ID:
         print("❌ Faltan TELEGRAM_TOKEN o CHAT_ID")
         sys.exit(1)
