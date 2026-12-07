@@ -21,6 +21,7 @@ HEADERS = {
 }
 
 WN_URL = "https://f95zone.to/whats-new/posts/?type=post"
+RSS_URL = "https://f95zone.to/forums/-/index.rss"
 SPANISH_KW = ("spanish", "español", "espanol", "castellano")
 
 
@@ -56,15 +57,33 @@ def send_message(text):
         return False
 
 
+def fetch(session, url, tries=3):
+    for i in range(tries):
+        try:
+            r = session.get(url, headers=HEADERS, timeout=25)
+            if r.status_code in (429, 503):
+                print(f"⏳ HTTP {r.status_code}, esperando 8s...")
+                time.sleep(8)
+                continue
+            return r
+        except Exception as e:
+            print(f"⚠️ Fallo de red ({e}), reintento {i + 1}/{tries}")
+            time.sleep(5)
+    return None
+
+
+def is_login_redirect(r):
+    return r is not None and "login" in r.url.lower()
+
+
 def norm_thread_url(href):
-    """Siempre al PRIMER post: elimina /page-N, /unread y #post-XXXX."""
     m = re.search(r'(/threads/[^/]+?\.\d+)', href)
     if not m:
         return None
     return "https://f95zone.to" + m.group(1) + "/"
 
 
-def extract_threads(soup):
+def extract_threads_html(soup):
     found = {}
     for a in soup.find_all('a', href=True):
         m = re.search(r'/threads/[^/]+?\.(\d+)', a['href'])
@@ -81,15 +100,58 @@ def extract_threads(soup):
     return found
 
 
+def extract_threads_rss(text):
+    found = {}
+    soup = BeautifulSoup(text, 'html.parser')
+    for item in soup.find_all('item'):
+        t = item.find('title')
+        l = item.find('link')
+        if not t or not l:
+            continue
+        title = t.get_text(strip=True)
+        href = l.get_text(strip=True)
+        m = re.search(r'/threads/[^/]+?\.(\d+)', href)
+        if not m or not title:
+            continue
+        pid = m.group(1)
+        if pid not in found:
+            link = norm_thread_url(href)
+            if link:
+                found[pid] = (title, link)
+    return found
+
+
+def collect_threads(session):
+    """Vía autenticada si la cookie sirve; si no, RSS público. Nunca muere por la cookie."""
+    if F95_COOKIE:
+        session.cookies.set('xf_user', F95_COOKIE)
+        session.cookies.set('xf_nojs', '0')
+        r = fetch(session, WN_URL)
+        if r is not None and r.status_code == 200 and not is_login_redirect(r):
+            print("🔐 Modo cookie: whats-new aceptado.")
+            return extract_threads_html(BeautifulSoup(r.text, 'html.parser')), "cookie"
+        print("⚠️ Cookie rechazada o whats-new privado: cambio a modo invitado (RSS público).")
+    else:
+        print("ℹ️ Sin F95_COOKIE: modo invitado (RSS público).")
+
+    r = fetch(session, RSS_URL)
+    if r is not None and r.status_code == 200:
+        threads = extract_threads_rss(r.text)
+        if threads:
+            print(f"📡 Modo invitado: {len(threads)} hilos desde RSS.")
+            return threads, "invitado (RSS)"
+    print("❌ No se pudo obtener ningún listado de hilos (red o bloqueo).")
+    return {}, "sin fuente"
+
+
 def get_first_post(session, thread_url):
-    """Descarga el hilo y devuelve SOLO el primer post, sin firmas ni citas."""
-    r = session.get(thread_url, headers=HEADERS, timeout=25)
-    if r.status_code != 200:
-        print(f"❌ HTTP {r.status_code} en {thread_url}")
+    r = fetch(session, thread_url)
+    if r is None or r.status_code != 200:
+        print(f"❌ No accesible: {thread_url}")
         return None
-    if "login" in r.url.lower():
-        print("❌ CRÍTICO: F95Zone redirigió al login. La cookie expiró.")
-        sys.exit(1)
+    if is_login_redirect(r):
+        print(f"⚠️ Hilo privado, se omite: {thread_url}")
+        return None
     soup = BeautifulSoup(r.text, 'html.parser')
     posts = soup.select('article.message--post')
     node = posts[0] if posts else soup.select_one('div.bbWrapper')
@@ -114,7 +176,6 @@ def analyze(node):
     lang_line = field(op_text, "Language")
     ver_line = field(op_text, "Version")
 
-    # Fuente de verdad: campos oficiales del primer post.
     if os_line:
         has_android = "android" in os_line.lower()
     else:
@@ -124,7 +185,6 @@ def analyze(node):
         has_spanish = any(k in lang_line.lower() for k in SPANISH_KW)
     else:
         has_spanish = False
-    # Traducciones / Extras DENTRO del primer post (spoiler Translations, enlaces de traducción).
     if not has_spanish:
         has_spanish = any(k in op_lower for k in SPANISH_KW)
 
@@ -137,63 +197,47 @@ def analyze(node):
 
 
 def check_updates():
-    if not F95_COOKIE:
-        print("❌ CRÍTICO: Falta F95_COOKIE en GitHub Secrets.")
-        sys.exit(1)
-
     session = requests.Session()
-    session.cookies.set('xf_user', F95_COOKIE)
-    session.cookies.set('xf_nojs', '0')
-
-    try:
-        print(f"[{datetime.now().strftime('%H:%M:%S')}] 🔄 Revisando F95Zone (What's New - Posts)...")
-        r = session.get(WN_URL, headers=HEADERS, timeout=25)
-        if r.status_code != 200:
-            print(f"❌ CRÍTICO: F95Zone devolvió HTTP {r.status_code}.")
-            sys.exit(1)
-        if "login" in r.url.lower():
-            print("❌ CRÍTICO: F95Zone redirigió al login. La cookie expiró.")
-            sys.exit(1)
-
-        soup = BeautifulSoup(r.text, 'html.parser')
-        threads = extract_threads(soup)
-        print(f"🔍 Encontrados {len(threads)} hilos recientes en la página.")
-
-        count = 0
-        for pid, (title, link) in threads.items():
-            if pid in seen_posts:
-                continue
-            print(f"🔍 Analizando (primer post): {title[:60]}...")
-            node = get_first_post(session, link)
-            if node is None:
-                continue
-            has_spanish, has_android, version, os_line, lang_line = analyze(node)
-            print(f"   OS oficial: {os_line or '—'} | Language oficial: {lang_line or '—'} | ES={has_spanish} AND={has_android}")
-
-            if has_spanish and has_android:
-                print(f"🎯 ¡ESPAÑOL + ANDROID DETECTADO!: {title}")
-                msg = (f"<b>📱 Nuevo/Actualizado en Español (Android)</b>\n\n"
-                       f"<b>{title}</b>\n"
-                       f"📌 Versión: {version}\n"
-                       f"📱 SO (F95): {os_line or '—'}\n"
-                       f"🌐 Idioma (F95): {lang_line or '—'}\n\n"
-                       f"🔗 <a href='{link}'>Ver hilo en F95Zone</a>")
-                if send_message(msg):
-                    seen_posts.add(pid)
-                    count += 1
-            time.sleep(1.0)
-
-        print(f"✅ Revisión terminada. Encontrados {count} juegos nuevos.")
+    print(f"[{datetime.now().strftime('%H:%M:%S')}] 🔄 Revisando F95Zone...")
+    threads, mode = collect_threads(session)
+    if not threads:
+        print("✅ Nada que revisar esta vez.")
         save_seen(seen_posts)
-        print(f"💾 Memoria guardada ({len(seen_posts)} IDs).")
+        return
 
-    except Exception as e:
-        print(f"❌ Error general no manejado: {e}")
-        sys.exit(1)
+    print(f"🔍 {len(threads)} hilos recientes ({mode}).")
+    count = 0
+    for pid, (title, link) in threads.items():
+        if pid in seen_posts:
+            continue
+        print(f"🔍 Analizando (primer post): {title[:60]}...")
+        node = get_first_post(session, link)
+        if node is None:
+            continue
+        has_spanish, has_android, version, os_line, lang_line = analyze(node)
+        print(f"   OS oficial: {os_line or '—'} | Language oficial: {lang_line or '—'} | ES={has_spanish} AND={has_android}")
+
+        if has_spanish and has_android:
+            print(f"🎯 ¡ESPAÑOL + ANDROID DETECTADO!: {title}")
+            msg = (f"<b>📱 Nuevo/Actualizado en Español (Android)</b>\n\n"
+                   f"<b>{title}</b>\n"
+                   f"📌 Versión: {version}\n"
+                   f"📱 SO (F95): {os_line or '—'}\n"
+                   f"🌐 Idioma (F95): {lang_line or '—'}\n"
+                   f"🔎 Fuente: {mode}\n\n"
+                   f"🔗 <a href='{link}'>Ver hilo en F95Zone</a>")
+            if send_message(msg):
+                seen_posts.add(pid)
+                count += 1
+        time.sleep(1.0)
+
+    print(f"✅ Revisión terminada. Encontrados {count} juegos nuevos.")
+    save_seen(seen_posts)
+    print(f"💾 Memoria guardada ({len(seen_posts)} IDs).")
 
 
 if __name__ == "__main__":
-    print("🚀 Monitor F95 Español + Android - v2 (campos oficiales del primer post)")
+    print("🚀 Monitor F95 Español + Android - v3 (cookie opcional + campos oficiales)")
     if not TOKEN or not CHAT_ID:
         print("❌ Faltan TELEGRAM_TOKEN o CHAT_ID")
         sys.exit(1)
