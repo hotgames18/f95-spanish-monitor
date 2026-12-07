@@ -31,9 +31,12 @@ NON_GAME_TITLE = re.compile(
     r'tutorial|tutorials|rules|tool|tools|patch|patches|fix|fixes|save|saves|walkthrough)\b',
     re.I
 )
-FIELD_STOP = (r'(?=^\s*(?:OS|Language|Version|Thread Updated|Release Date|Developer|'
-              r'Censored|Genre|Translations|Extras|DOWNLOAD|Installation|Changelog|'
-              r'Developer Notes)\s*:|\Z)')
+STOP_LABELS = (
+    r'(?:OS|Language|Version|Thread Updated|Release Date|Developer|Censored|Genre|'
+    r'Translations|Extras|DOWNLOAD|Installation|Changelog|Developer Notes|'
+    r'Voices?|Stores?|VNDB|Length|Other Games|Prequel|Sequel|Development Thread|'
+    r'Steam|DLsite|Fanza|Itch|Patreon|Updated|Release|Links?|Website)'
+)
 
 _last_req = 0.0
 _robots = {}
@@ -167,10 +170,31 @@ def extract_threads_html(soup):
 
 
 def field_block(text, name):
-    m = re.search(r'(?ims)^\s*' + name + r'\s*:\s*(.*?)' + FIELD_STOP, text)
+    m = re.search(r'(?is)\b' + name + r'\s*:\s*(.*?)(?=\s*' + STOP_LABELS + r'\s*:|\Z)', text)
     if not m:
         return ""
     return re.sub(r'\s+', ' ', m.group(1)).strip()
+
+
+def mirror_language_html(html):
+    """Idiomas desde el contenedor HTML (incluye chips ocultos si están en el DOM)."""
+    soup = BeautifulSoup(html, 'html.parser')
+    lab = None
+    for s in soup.find_all(string=re.compile(r'^\s*Language\s*:', re.I)):
+        lab = s
+        break
+    if lab is None:
+        return ""
+    node = lab.parent
+    for _ in range(2):
+        if node is None:
+            break
+        txt = ' '.join(node.stripped_strings)
+        m = re.search(r'(?is)Language\s*:\s*(.*?)(?=\s*' + STOP_LABELS + r'\s*:|\Z)', txt)
+        if m and m.group(1).strip():
+            return re.sub(r'\s+', ' ', m.group(1)).strip()
+        node = node.parent
+    return ""
 
 
 def title_version(title):
@@ -220,15 +244,14 @@ def get_first_post(session, thread_url):
     return node
 
 
-def evaluate(text, title, allow_extras=False):
+def evaluate(text, title, allow_extras=False, lang_override=""):
     ok, reason = game_gate(title, text)
     if not ok:
         return None, reason
     os_line = field_block(text, "OS")
-    lang_line = field_block(text, "Language")
+    lang_line = lang_override or field_block(text, "Language")
     ver = field_block(text, "Version") or title_version(title) or "Desconocida"
     has_android = "android" in os_line.lower()
-    # Español SOLO desde campos oficiales: Language, y en F95 Translations/Extras.
     has_spanish = any(k in lang_line.lower() for k in SPANISH_KW)
     if not has_spanish and allow_extras:
         trans = field_block(text, "Translations").lower()
@@ -319,11 +342,14 @@ def try_mirror(session):
         fetched += 1
         analyzed += 1
         text = BeautifulSoup(r.text, 'html.parser').get_text("\n", strip=True)
-        res, reason = evaluate(text, title, allow_extras=False)
+        lang_html = mirror_language_html(r.text)
+        res, reason = evaluate(text, title, allow_extras=False, lang_override=lang_html)
         if res is None:
             print(f"⏭️ Omitido mirror ({reason}): {title[:60]}")
             continue
         es, android, ver, os_line, lang_line = res
+        if re.search(r'\+\s*\d+', lang_line):
+            print(f"⚠️ Idiomas colapsados (+N) en mirror, lista incompleta: {title[:60]}")
         m = re.search(r'https://f95zone\.to/threads/[^"\s<>]+?\.\d+', r.text)
         link = m.group(0) if m else url
         print(f"🔍 {title[:60]} | OS: {os_line or '—'} | Lang: {lang_line or '—'} | ES={es} AND={android}")
@@ -373,7 +399,7 @@ def check_updates():
 
 
 if __name__ == "__main__":
-    print("🚀 Monitor F95 Español + Android - v9 (español solo por campos oficiales)")
+    print("🚀 Monitor F95 Español + Android - v10 (campos limpios sin sangrado inline)")
     if not TOKEN or not CHAT_ID:
         print("❌ Faltan TELEGRAM_TOKEN o CHAT_ID")
         sys.exit(1)
