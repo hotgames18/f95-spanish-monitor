@@ -66,7 +66,16 @@ memory = load_mem()
 
 
 def norm_ver(s):
-    return re.sub(r'[^a-z0-9]+', '', (s or '').lower())
+    """Normaliza versión extrayendo solo dígitos y letras significativas."""
+    if not s:
+        return ""
+    # Extraer patrón numérico principal (ej: "0.1.0" → "010", "1.7.7.0" → "1770")
+    m = re.search(r'(\d+(?:\.\d+)+)', s)
+    if m:
+        return re.sub(r'\D', '', m.group(1))
+    # Si no hay patrón numérico, extraer solo dígitos
+    digits = re.sub(r'\D', '', s)
+    return digits if digits else re.sub(r'[^a-z0-9]', '', s.lower())
 
 
 def send_message(text):
@@ -269,8 +278,10 @@ def evaluate(text, title, allow_extras=False, lang_override=""):
     return (has_spanish, has_android, ver, os_line, lang_line), ""
 
 
-def remember(key, tver, ver):
-    memory[key] = norm_ver(tver or ver)
+def remember(key, tver):
+    """Guarda solo la versión del título (consistente)."""
+    if tver:
+        memory[key] = norm_ver(tver)
 
 
 def try_f95(session):
@@ -312,15 +323,15 @@ def try_f95(session):
         res, reason = evaluate(text, title, allow_extras=True)
         if res is None:
             print(f"⏭️ Omitido ({reason}): {title[:60]}")
-            remember(pid, tver, title_version(title))
+            remember(pid, tver)
             continue
         es, android, ver, os_line, lang_line = res
-        is_new = memory.get(pid) != norm_ver(ver)
-        remember(pid, tver, ver)
-        print(f"🔍 {title[:60]} | OS: {os_line or '—'} | Lang: {lang_line or '—'} | ES={es} AND={android}")
+        is_new = memory.get(pid) != norm_ver(tver)
+        remember(pid, tver)
+        print(f"🔍 {title[:60]} | OS: {os_line or '—'} | Lang: {lang_line or '—'} | ES={es} AND={android} | tver={tver} mem={memory.get(pid)}")
         if es and android:
             if not is_new:
-                print(f"🔁 Ya analizado en versión {ver}: {title[:60]}")
+                print(f"🔁 Ya analizado en versión {tver}: {title[:60]}")
             else:
                 candidates.append((pid, title, ver, os_line, lang_line, link, "F95 público"))
     if skipped:
@@ -370,7 +381,7 @@ def try_mirror(session):
         res, reason = evaluate(text, title, allow_extras=False, lang_override=lang_html)
         if res is None:
             print(f"⏭️ Omitido mirror ({reason}): {title[:60]}")
-            remember(slug, tver, title_version(title))
+            remember(slug, tver)
             continue
         es, android, ver, os_line, lang_line = res
         if re.search(r'\+\s*\d+', lang_line):
@@ -381,12 +392,12 @@ def try_mirror(session):
                 print(f"⚠️ Idiomas colapsados (+N), lista incompleta: {title[:60]}")
         m = re.search(r'https://f95zone\.to/threads/[^"\s<>]+?\.\d+', r.text)
         link = m.group(0) if m else url
-        is_new = memory.get(slug) != norm_ver(ver)
-        remember(slug, tver, ver)
-        print(f"🔍 {title[:60]} | OS: {os_line or '—'} | Lang: {lang_line or '—'} | ES={es} AND={android}")
+        is_new = memory.get(slug) != norm_ver(tver)
+        remember(slug, tver)
+        print(f"🔍 {title[:60]} | OS: {os_line or '—'} | Lang: {lang_line or '—'} | ES={es} AND={android} | tver={tver} mem={memory.get(slug)}")
         if es and android:
             if not is_new:
-                print(f"🔁 Ya analizado en versión {ver}: {title[:60]}")
+                print(f"🔁 Ya analizado en versión {tver}: {title[:60]}")
             else:
                 candidates.append((slug, title, ver, os_line, lang_line, link, "mirror"))
     if skipped:
@@ -428,7 +439,7 @@ def check_updates():
 
 
 if __name__ == "__main__":
-    print("🚀 Monitor F95 Español + Android - v11 (cobertura completa de la cola)")
+    print("🚀 Monitor F95 Español + Android - v12 (normalización robusta de versión)")
     if not TOKEN or not CHAT_ID:
         print("❌ Faltan TELEGRAM_TOKEN o CHAT_ID")
         sys.exit(1)
